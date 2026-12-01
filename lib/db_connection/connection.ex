@@ -12,8 +12,13 @@ defmodule DBConnection.Connection do
 
   @doc false
   def start_link(mod, %DBConnection.SensitiveData{data: opts} = sensitive_options, pool, tag) do
-    start_opts = Keyword.take(opts, [:debug, :spawn_opt])
-    :gen_statem.start_link(__MODULE__, {mod, sensitive_options, pool, tag}, start_opts)
+    # The worker supervisor may try to replace a child before the watcher stops it.
+    if Process.alive?(pool) do
+      start_opts = Keyword.take(opts, [:debug, :spawn_opt])
+      :gen_statem.start_link(__MODULE__, {mod, sensitive_options, pool, tag}, start_opts)
+    else
+      :ignore
+    end
   end
 
   @doc false
@@ -76,71 +81,10 @@ defmodule DBConnection.Connection do
   def handle_event(type, info, state, s)
 
   def handle_event(:internal, {:connect, _info}, :no_state, s) do
-    %{mod: mod, opts: opts, backoff: backoff, after_connect: after_connect} = s
-
-    try do
-      case connect_opts(opts) do
-        {:error, err} when is_exception(err) -> {:error, err}
-        connect_opts -> apply(mod, :connect, [connect_opts])
-      end
-    rescue
-      e ->
-        {e, stack} = maybe_sanitize_exception(e, __STACKTRACE__, opts)
-        reraise e, stack
+    if Process.alive?(s.pool) do
+      connect(s)
     else
-      {:ok, state} when after_connect != nil ->
-        ref = make_ref()
-        connected_at = System.monotonic_time()
-        :gen_statem.cast(self(), {:after_connect, ref})
-        {:keep_state, %{s | state: state, client: {ref, :connect}, connected_at: connected_at}}
-
-      {:ok, state} ->
-        backoff = backoff && Backoff.reset(backoff)
-        ref = make_ref()
-        connected_at = System.monotonic_time()
-        :gen_statem.cast(self(), {:connected, ref})
-
-        {:keep_state,
-         %{
-           s
-           | state: state,
-             client: {ref, :connect},
-             backoff: backoff,
-             connected_at: connected_at
-         }}
-
-      {:error, err} when is_nil(backoff) ->
-        Logger.error(
-          fn ->
-            [
-              inspect(mod),
-              " (",
-              Util.inspect_pid(self()),
-              ") failed to connect: " | Exception.format_banner(:error, err, [])
-            ]
-          end,
-          crash_reason: {err, []}
-        )
-
-        raise err
-
-      {:error, err} ->
-        Logger.error(
-          fn ->
-            [
-              inspect(mod),
-              ?\s,
-              ?(,
-              Util.inspect_pid(self()),
-              ") failed to connect: "
-              | Exception.format_banner(:error, err, [])
-            ]
-          end,
-          crash_reason: {err, []}
-        )
-
-        {timeout, backoff} = Backoff.backoff(backoff)
-        {:keep_state, %{s | backoff: backoff}, {{:timeout, :backoff}, timeout, nil}}
+      {:stop, {:shutdown, :no_more_pool}, s}
     end
   end
 
@@ -421,6 +365,75 @@ defmodule DBConnection.Connection do
 
   defp sanitized_message(%KeyError{} = e), do: ": #{Exception.message(%{e | term: nil})}"
   defp sanitized_message(_), do: ""
+
+  defp connect(s) do
+    %{mod: mod, opts: opts, backoff: backoff, after_connect: after_connect} = s
+
+    try do
+      case connect_opts(opts) do
+        {:error, err} when is_exception(err) -> {:error, err}
+        connect_opts -> apply(mod, :connect, [connect_opts])
+      end
+    rescue
+      e ->
+        {e, stack} = maybe_sanitize_exception(e, __STACKTRACE__, opts)
+        reraise e, stack
+    else
+      {:ok, state} when after_connect != nil ->
+        ref = make_ref()
+        connected_at = System.monotonic_time()
+        :gen_statem.cast(self(), {:after_connect, ref})
+        {:keep_state, %{s | state: state, client: {ref, :connect}, connected_at: connected_at}}
+
+      {:ok, state} ->
+        backoff = backoff && Backoff.reset(backoff)
+        ref = make_ref()
+        connected_at = System.monotonic_time()
+        :gen_statem.cast(self(), {:connected, ref})
+
+        {:keep_state,
+         %{
+           s
+           | state: state,
+             client: {ref, :connect},
+             backoff: backoff,
+             connected_at: connected_at
+         }}
+
+      {:error, err} when is_nil(backoff) ->
+        Logger.error(
+          fn ->
+            [
+              inspect(mod),
+              " (",
+              Util.inspect_pid(self()),
+              ") failed to connect: " | Exception.format_banner(:error, err, [])
+            ]
+          end,
+          crash_reason: {err, []}
+        )
+
+        raise err
+
+      {:error, err} ->
+        Logger.error(
+          fn ->
+            [
+              inspect(mod),
+              ?\s,
+              ?(,
+              Util.inspect_pid(self()),
+              ") failed to connect: "
+              | Exception.format_banner(:error, err, [])
+            ]
+          end,
+          crash_reason: {err, []}
+        )
+
+        {timeout, backoff} = Backoff.backoff(backoff)
+        {:keep_state, %{s | backoff: backoff}, {{:timeout, :backoff}, timeout, nil}}
+    end
+  end
 
   defp connect_opts(opts) do
     case Keyword.get(opts, :configure) do
