@@ -317,24 +317,10 @@ defmodule DBConnection.Holder do
         Process.demonitor(lock, [:flush])
         {deadline, ops} = start_deadline(timeout, pool, ref, holder, start)
 
-        try do
-          :ets.update_element(holder, :conn, [{conn(:lock) + 1, lock} | ops])
-        rescue
-          ArgumentError ->
-            # The ownership proxy may have deleted the holder after handing it over.
-            cancel_deadline(deadline)
+        pool_ref =
+          pool_ref(pool: pool, reference: ref, deadline: deadline, holder: holder, lock: lock)
 
-            {:error,
-             DBConnection.ConnectionError.exception(
-               "connection not available because the pool closed it during checkout"
-             )}
-        else
-          _ ->
-            pool_ref =
-              pool_ref(pool: pool, reference: ref, deadline: deadline, holder: holder, lock: lock)
-
-            checkout_result(holder, pool_ref, checkin_time, timeout)
-        end
+        checkout_result(pool_ref, [{conn(:lock) + 1, lock} | ops], checkin_time, timeout)
 
       {^lock, reply} ->
         Process.demonitor(lock, [:flush])
@@ -345,22 +331,34 @@ defmodule DBConnection.Holder do
     end
   end
 
-  defp checkout_result(holder, pool_ref, checkin_time, timeout) do
-    if deadline_reached?(timeout) do
-      err = checkout_deadline_error()
-      disconnect(pool_ref, err)
-      {:error, err}
-    else
-      try do
-        :ets.lookup(holder, :conn)
-      rescue
-        ArgumentError ->
-          # Deadline could hit and be handled by the pool before using the connection.
+  defp checkout_result(pool_ref, ops, checkin_time, timeout) do
+    pool_ref(holder: holder, deadline: deadline) = pool_ref
+
+    try do
+      :ets.update_element(holder, :conn, ops)
+      :ets.lookup(holder, :conn)
+    rescue
+      ArgumentError ->
+        # The pool may delete the holder before either ETS operation.
+        cancel_deadline(deadline)
+
+        if deadline_reached?(timeout) do
           {:error, checkout_deadline_error()}
-      else
-        [conn(module: mod, state: state)] ->
+        else
+          {:error,
+           DBConnection.ConnectionError.exception(
+             "connection not available because the pool closed it during checkout"
+           )}
+        end
+    else
+      [conn(module: mod, state: state)] ->
+        if deadline_reached?(timeout) do
+          err = checkout_deadline_error()
+          disconnect(pool_ref, err)
+          {:error, err}
+        else
           {:ok, pool_ref, mod, checkin_time, state}
-      end
+        end
     end
   end
 
