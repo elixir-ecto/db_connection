@@ -160,4 +160,56 @@ defmodule OwnerTest do
     assert %{source: {:proxy, ^proxy}} = GenServer.call(proxy, :get_connection_metrics)
     refute_receive {:DOWN, ^monitor_ref, :process, ^proxy, _reason}
   end
+
+  test "serves a queued client with a new connection after a disconnect" do
+    stack = [
+      {:ok, :first},
+      {:idle, :first},
+      {:disconnect, RuntimeError.exception("broken"), :first},
+      :ok,
+      {:ok, :replacement},
+      fn _, :replacement -> {:idle, :replacement} end
+    ]
+
+    {:ok, agent} = A.start_link(stack)
+    {:ok, pool} = P.start_link(agent: agent, ownership_mode: :manual, queue_target: 5_000)
+    :ok = Ownership.ownership_checkout(pool, [])
+
+    waiter =
+      P.run(pool, fn conn ->
+        task = Task.async(fn -> P.status(pool, agent: agent) end)
+
+        TestHelpers.poll(fn ->
+          assert [_, %{checkout_queue_length: 1}] =
+                   P.get_connection_metrics(pool, pool: Ownership)
+        end)
+
+        assert P.status(conn) == :error
+        task
+      end)
+
+    assert Task.await(waiter) == :idle
+  end
+
+  test "forgets the disconnected client when there are no waiters" do
+    stack = [
+      {:ok, :state},
+      {:disconnect, RuntimeError.exception("broken"), :state},
+      :ok,
+      {:ok, :replacement}
+    ]
+
+    {:ok, agent} = A.start_link(stack)
+    {:ok, pool} = P.start_link(agent: agent, ownership_mode: :manual)
+    :ok = Ownership.ownership_checkout(pool, [])
+    {:owner, _, proxy} = Map.fetch!(:sys.get_state(pool).checkouts, self())
+    monitor = Process.monitor(proxy)
+
+    assert P.status(pool) == :error
+    assert %{ready_conn_count: 0} = GenServer.call(proxy, :get_connection_metrics)
+    :ok = Ownership.ownership_checkin(pool, [])
+
+    assert_receive {:DOWN, ^monitor, :process, ^proxy, {:shutdown, reason}}
+    refute Exception.format_exit({:shutdown, reason}) =~ "is still using a connection"
+  end
 end

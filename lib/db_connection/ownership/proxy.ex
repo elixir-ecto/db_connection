@@ -100,33 +100,6 @@ defmodule DBConnection.Ownership.Proxy do
 
   def handle_info(
         {:db_connection, from, {:checkout, _caller, _now, _queue?}},
-        %{holder: nil} = state
-      ) do
-    %{pool: pool, pool_opts: pool_opts, owner: {_, owner_ref}, post_checkout: post_checkout} =
-      state
-
-    case Holder.checkout(pool, [self()], pool_opts) do
-      {:ok, pool_ref, original_mod, _idle_time, conn_state} ->
-        case post_checkout.(original_mod, conn_state) do
-          {:ok, conn_mod, conn_state} ->
-            holder = Holder.new(self(), owner_ref, conn_mod, conn_state)
-            state = %{state | pool_ref: pool_ref, holder: holder, mod: original_mod}
-            checkout(from, state)
-
-          {:disconnect, err, ^original_mod, _conn_state} ->
-            Holder.disconnect(pool_ref, err)
-            Holder.reply_error(from, err)
-            {:stop, {:shutdown, err}, state}
-        end
-
-      {:error, err} ->
-        Holder.reply_error(from, err)
-        {:stop, {:shutdown, err}, state}
-    end
-  end
-
-  def handle_info(
-        {:db_connection, from, {:checkout, _caller, _now, _queue?}},
         %{client: nil} = state
       ) do
     checkout(from, state)
@@ -197,6 +170,30 @@ defmodule DBConnection.Ownership.Proxy do
     }
 
     {:reply, connection_metrics, state}
+  end
+
+  defp checkout(from, %{holder: nil} = state) do
+    %{pool: pool, pool_opts: pool_opts, owner: {_, owner_ref}, post_checkout: post_checkout} =
+      state
+
+    case Holder.checkout(pool, [self()], pool_opts) do
+      {:ok, pool_ref, original_mod, _idle_time, conn_state} ->
+        case post_checkout.(original_mod, conn_state) do
+          {:ok, conn_mod, conn_state} ->
+            holder = Holder.new(self(), owner_ref, conn_mod, conn_state)
+            state = %{state | pool_ref: pool_ref, holder: holder, mod: original_mod}
+            checkout(from, state)
+
+          {:disconnect, err, ^original_mod, _conn_state} ->
+            Holder.disconnect(pool_ref, err)
+            Holder.reply_error(from, err)
+            {:stop, {:shutdown, err}, state}
+        end
+
+      {:error, err} ->
+        Holder.reply_error(from, err)
+        {:stop, {:shutdown, err}, state}
+    end
   end
 
   defp checkout({pid, ref} = from, %{holder: holder} = state) do
@@ -286,7 +283,7 @@ defmodule DBConnection.Ownership.Proxy do
           done.(pool_ref, err)
 
           if keep_alive? do
-            {:noreply, %{state | holder: nil}}
+            checkin(%{state | holder: nil})
           else
             {:stop, {:shutdown, err}, state}
           end
