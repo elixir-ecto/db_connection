@@ -85,11 +85,8 @@ defmodule DBConnection.WatcherTest do
     {pool, pool_ref} = spawn_monitor(fn -> Process.sleep(:infinity) end)
 
     # Start the worker supervisor directly so watcher cleanup cannot win the race.
-    sup =
-      start_supervised!(
-        {DBConnection.ConnectionPool.Pool,
-         {pool, make_ref(), C, [agent: agent, backoff_min: 1, backoff_max: 1]}}
-      )
+    opts = %DBConnection.SensitiveData{data: [agent: agent, backoff_min: 1, backoff_max: 1]}
+    sup = start_supervised!({DBConnection.ConnectionPool.Pool, {pool, make_ref(), C, opts}})
 
     assert_receive {:connecting, worker}
     worker_ref = Process.monitor(worker)
