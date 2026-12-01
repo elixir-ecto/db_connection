@@ -249,7 +249,7 @@ defmodule ConnectTest do
     assert [{:connect, _} | _] = A.record(agent)
   end
 
-  test "backoff :stop replaces the disconnected worker while its pool is alive" do
+  test "backoff :stop exits after disconnect without attempting to connect" do
     err = RuntimeError.exception("oops")
 
     stack = [
@@ -260,10 +260,7 @@ defmodule ConnectTest do
       end,
       {:disconnect, err, :discon},
       :ok,
-      fn opts ->
-        send(opts[:parent], {:replacement, self()})
-        {:ok, :state}
-      end
+      {:ok, :state}
     ]
 
     {:ok, agent} = A.start_link(stack)
@@ -275,13 +272,28 @@ defmodule ConnectTest do
 
     assert_receive {:hi, conn}
     assert_receive {:EXIT, ^conn, {:shutdown, ^err}}
-    assert_receive {:replacement, replacement}
-    assert replacement != conn
 
     assert [
              {:connect, [_]},
              {:handle_close, _} | _
            ] = A.record(agent)
+  end
+
+  test "backoff :stop replaces the disconnected worker while its pool is alive" do
+    connected = fn opts ->
+      send(opts[:parent], {:connected, self()})
+      {:ok, :state}
+    end
+
+    err = RuntimeError.exception("oops")
+    {:ok, agent} = A.start_link([connected, {:disconnect, err, :state}, :ok, connected])
+    {:ok, pool} = P.start_link(agent: agent, parent: self(), backoff_type: :stop)
+    assert_receive {:connected, first}
+
+    P.close(pool, %Q{})
+
+    assert_receive {:connected, replacement}
+    assert replacement != first
   end
 
   test "backoff after failed after_connect" do
