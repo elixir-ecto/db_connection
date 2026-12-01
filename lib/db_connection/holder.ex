@@ -316,12 +316,25 @@ defmodule DBConnection.Holder do
       {:"ETS-TRANSFER", holder, pool, {^lock, ref, checkin_time}} ->
         Process.demonitor(lock, [:flush])
         {deadline, ops} = start_deadline(timeout, pool, ref, holder, start)
-        :ets.update_element(holder, :conn, [{conn(:lock) + 1, lock} | ops])
 
-        pool_ref =
-          pool_ref(pool: pool, reference: ref, deadline: deadline, holder: holder, lock: lock)
+        try do
+          :ets.update_element(holder, :conn, [{conn(:lock) + 1, lock} | ops])
+        rescue
+          ArgumentError ->
+            # The ownership proxy may have deleted the holder after handing it over.
+            cancel_deadline(deadline)
 
-        checkout_result(holder, pool_ref, checkin_time, timeout)
+            {:error,
+             DBConnection.ConnectionError.exception(
+               "connection not available because the pool closed it during checkout"
+             )}
+        else
+          _ ->
+            pool_ref =
+              pool_ref(pool: pool, reference: ref, deadline: deadline, holder: holder, lock: lock)
+
+            checkout_result(holder, pool_ref, checkin_time, timeout)
+        end
 
       {^lock, reply} ->
         Process.demonitor(lock, [:flush])
