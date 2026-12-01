@@ -4,6 +4,39 @@ defmodule DBConnection.WatcherTest do
   alias TestConnection, as: C
   alias TestAgent, as: A
 
+  test "does not start replacement connections after the pool dies during connect" do
+    parent = self()
+
+    connect = fn _opts ->
+      send(parent, {:connecting, self()})
+
+      receive do
+        :connected -> {:ok, :state}
+      end
+    end
+
+    {:ok, agent} = A.start_link([connect, :ok, connect])
+    {pool, pool_ref} = spawn_monitor(fn -> Process.sleep(:infinity) end)
+
+    # Start the worker supervisor directly so watcher cleanup cannot win the race.
+    sup =
+      start_supervised!({DBConnection.ConnectionPool.Pool, {pool, make_ref(), C, [agent: agent]}})
+
+    assert_receive {:connecting, worker}
+    worker_ref = Process.monitor(worker)
+    Process.exit(pool, :kill)
+    assert_receive {:DOWN, ^pool_ref, :process, ^pool, :killed}
+
+    send(worker, :connected)
+    assert_receive {:DOWN, ^worker_ref, :process, ^worker, {:shutdown, :no_more_pool}}
+
+    TestHelpers.poll(fn ->
+      assert [{_, :undefined, :worker, _}] = Supervisor.which_children(sup)
+    end)
+
+    refute_received {:connecting, _}
+  end
+
   test "starting a new pool is not blocked by a slow-to-terminate pool" do
     {:ok, agent1} =
       A.start_link([

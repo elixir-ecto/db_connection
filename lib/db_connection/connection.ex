@@ -12,8 +12,13 @@ defmodule DBConnection.Connection do
 
   @doc false
   def start_link(mod, %DBConnection.SensitiveData{data: opts} = sensitive_options, pool, tag) do
-    start_opts = Keyword.take(opts, [:debug, :spawn_opt])
-    :gen_statem.start_link(__MODULE__, {mod, sensitive_options, pool, tag}, start_opts)
+    # The worker supervisor may try to replace a child before the watcher stops it.
+    if Process.alive?(pool) do
+      start_opts = Keyword.take(opts, [:debug, :spawn_opt])
+      :gen_statem.start_link(__MODULE__, {mod, sensitive_options, pool, tag}, start_opts)
+    else
+      :ignore
+    end
   end
 
   @doc false
