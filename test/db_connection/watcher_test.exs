@@ -4,6 +4,15 @@ defmodule DBConnection.WatcherTest do
   alias TestConnection, as: C
   alias TestAgent, as: A
 
+  test "does not start replacement connections after the pool dies during connect" do
+    assert_pool_death_during_connect({:ok, :state}, fn connect -> [connect, :ok, connect] end)
+  end
+
+  test "does not retry a failed connect after its pool has died" do
+    error = RuntimeError.exception("connection refused")
+    assert_pool_death_during_connect({:error, error}, fn connect -> [connect, connect] end)
+  end
+
   test "starting a new pool is not blocked by a slow-to-terminate pool" do
     {:ok, agent1} =
       A.start_link([
@@ -59,5 +68,47 @@ defmodule DBConnection.WatcherTest do
 
     # Ensure the pool supervisor actually terminates
     assert_receive {:DOWN, ^pool_sup_ref, _, _, _}, 5_000
+  end
+
+  defp assert_pool_death_during_connect(result, actions) do
+    parent = self()
+
+    connect = fn _opts ->
+      send(parent, {:connecting, self()})
+
+      receive do
+        {:finish_connect, result} -> result
+      end
+    end
+
+    {:ok, agent} = A.start_link(actions.(connect))
+    {pool, pool_ref} = spawn_monitor(fn -> Process.sleep(:infinity) end)
+
+    # Start the worker supervisor directly so watcher cleanup cannot win the race.
+    opts = %DBConnection.SensitiveData{data: [agent: agent, backoff_min: 1, backoff_max: 1]}
+    sup = start_supervised!({DBConnection.ConnectionPool.Pool, {pool, make_ref(), C, opts}})
+
+    assert_receive {:connecting, worker}
+    worker_ref = Process.monitor(worker)
+    Process.exit(pool, :kill)
+    assert_receive {:DOWN, ^pool_ref, :process, ^pool, :killed}
+
+    send(worker, {:finish_connect, result})
+
+    receive do
+      {:DOWN, ^worker_ref, :process, ^worker, reason} ->
+        assert reason == {:shutdown, :no_more_pool}
+
+      {:connecting, ^worker} ->
+        flunk("the same worker retried connect after pool death")
+    after
+      1_000 -> flunk("the connection worker did not stop")
+    end
+
+    TestHelpers.poll(fn ->
+      assert [{_, :undefined, :worker, _}] = Supervisor.which_children(sup)
+    end)
+
+    refute_received {:connecting, _}
   end
 end
