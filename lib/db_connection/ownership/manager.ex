@@ -227,8 +227,15 @@ defmodule DBConnection.Ownership.Manager do
         {:noreply, state}
 
       :not_found when mode == :manual ->
-        not_found(from, mode)
-        {:noreply, state}
+        case maybe_late(checkouts, state.owners, caller) do
+          {true, {_type, _ref, proxy}} ->
+            DBConnection.Holder.reply_redirect(from, caller, proxy)
+            {:noreply, state}
+
+          _ ->
+            not_found(from, mode)
+            {:noreply, state}
+        end
 
       :not_found ->
         {:shared, shared} = mode
@@ -450,5 +457,31 @@ defmodule DBConnection.Ownership.Manager do
     """
 
     DBConnection.Holder.reply_error(from, DBConnection.OwnershipError.exception(msg))
+  end
+
+  def maybe_late(checkouts, owners, caller) do
+    Enum.reduce_while(checkouts, false, fn {pid_or_late, allowance}, acc ->
+      with {:late, finder} <- pid_or_late,
+           {:allowed, ref, pid} <- allowance do
+        case finder do
+          {:global, global_name} ->
+            if :global.whereis_name(global_name) == caller do
+              {:halt, {true, allowance}}
+            else
+              {:cont, false}
+            end
+
+          {:local, local_name} ->
+            if Process.whereis(local_name) == caller do
+              {:halt, {true, allowance}}
+            else
+              {:cont, false}
+            end
+        end
+      else
+        _ ->
+          {:cont, false}
+      end
+    end)
   end
 end
